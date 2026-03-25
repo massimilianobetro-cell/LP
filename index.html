@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LP Desk — Hummingbot Simulation</title>
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+    body {
+      background-color: #060b17;
+      font-family: 'Courier New', 'Monaco', 'Lucida Console', monospace;
+      color: #cbd5e1;
+      overflow-x: hidden;
+    }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+
+    @keyframes flashGreen {
+      0%   { background-color: transparent; }
+      25%  { background-color: rgba(16, 185, 129, 0.22); }
+      100% { background-color: transparent; }
+    }
+    @keyframes flashRed {
+      0%   { background-color: transparent; }
+      25%  { background-color: rgba(239, 68, 68, 0.18); }
+      100% { background-color: transparent; }
+    }
+    @keyframes blink {
+      0%, 100% { opacity: 1; }
+      50%       { opacity: 0.25; }
+    }
+    @keyframes scanline {
+      0%   { transform: translateY(-100%); }
+      100% { transform: translateY(100vh); }
+    }
+
+    .flash-up   { animation: flashGreen 0.65s ease-out; }
+    .flash-down { animation: flashRed   0.65s ease-out; }
+    .blink      { animation: blink 1.8s ease-in-out infinite; }
+
+    .grid-bg {
+      background-image:
+        linear-gradient(rgba(30,41,59,0.35) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(30,41,59,0.35) 1px, transparent 1px);
+      background-size: 48px 48px;
+    }
+
+    .card {
+      background-color: #0b1221;
+      border: 1px solid #1e293b;
+      border-radius: 6px;
+    }
+    .card-header {
+      font-size: 10px;
+      letter-spacing: 0.15em;
+      text-transform: uppercase;
+      color: #475569;
+      margin-bottom: 12px;
+    }
+    input.cfg {
+      width: 100%;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 4px;
+      padding: 5px 8px;
+      font-size: 12px;
+      color: #e2e8f0;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    input.cfg:focus { border-color: #10b981; }
+
+    pre.yaml {
+      font-size: 11px;
+      line-height: 1.6;
+      color: #4ade80;
+      white-space: pre;
+      overflow: auto;
+      max-height: 220px;
+    }
+
+    .tag {
+      display: inline-block;
+      font-size: 10px;
+      padding: 2px 7px;
+      border-radius: 3px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+    }
+    .tag-open    { background: rgba(100,116,139,0.2); color: #94a3b8; }
+    .tag-partial { background: rgba(245,158,11,0.15); color: #fbbf24; }
+
+    table { border-collapse: collapse; width: 100%; }
+    th, td { padding: 0; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+const PAIRS   = ['BTC/USDT', 'ETH/USDT', 'USDC/USDT'];
+const INIT    = { 'BTC/USDT': 67843.20, 'ETH/USDT': 3318.45, 'USDC/USDT': 1.0001 };
+const VOLS    = { 'BTC/USDT': 0.20,     'ETH/USDT': 0.25,    'USDC/USDT': 0.007  };
+const RANGES  = { 'BTC/USDT': [60000, 76000], 'ETH/USDT': [2700, 4100], 'USDC/USDT': [0.997, 1.003] };
+const PD      = { 'BTC/USDT': 2, 'ETH/USDT': 2, 'USDC/USDT': 4 };
+const SD      = { 'BTC/USDT': 4, 'ETH/USDT': 3, 'USDC/USDT': 0 };
+const BSIZES  = { 'BTC/USDT': 0.10, 'ETH/USDT': 1.5, 'USDC/USDT': 8000 };
+const HIST    = 24;
+
+// ─── Utilities ────────────────────────────────────────────────────────────────
+
+const fmt    = (n, d=2) => (+n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtUSD = n => '$' + fmt(Math.abs(n), 2);
+const clamp  = (v, a, b) => Math.min(b, Math.max(a, v));
+const rand   = (a, b) => a + Math.random() * (b - a);
+const walk   = (p, vol, min, max) => clamp(p * (1 + (Math.random() - 0.48) * vol / 100), min, max);
+
+function initPrices() {
+  return Object.fromEntries(PAIRS.map(pair => {
+    const mid = INIT[pair];
+    return [pair, {
+      mid,
+      bid: +(mid * 0.9994).toFixed(PD[pair]),
+      ask: +(mid * 1.0006).toFixed(PD[pair]),
+      spread: 0.12,
+      dir: null,
+      history: Array(HIST).fill(mid),
+    }];
+  }));
+}
+
+function makeOrders(prices, cfg) {
+  const orders = [];
+  let id = 1;
+  const sp   = clamp(parseFloat(cfg.spread) || 0.12, 0.01, 5);
+  const mult = (parseFloat(cfg.orderAmount) || 0.1) / 0.1;
+
+  PAIRS.forEach(pair => {
+    const { mid } = prices[pair];
+    for (let tier = 0; tier < 3; tier++) {
+      const factor    = sp / 100 / 2 * (1 + tier * 0.55);
+      const baseSize  = BSIZES[pair] * mult * (1 - tier * 0.2) * rand(0.82, 1.18);
+      const fillPct   = (tier === 0 && Math.random() > 0.55) ? rand(12, 55) : 0;
+
+      orders.push({
+        id: id++, pair, side: 'BID',
+        price: +(mid * (1 - factor)).toFixed(PD[pair]),
+        size:  +baseSize.toFixed(SD[pair]),
+        status: fillPct > 0 ? 'PARTIAL' : 'OPEN',
+        filledPct: fillPct, tier,
+        age: Math.floor(rand(8, 210)),
+      });
+      orders.push({
+        id: id++, pair, side: 'ASK',
+        price: +(mid * (1 + factor)).toFixed(PD[pair]),
+        size:  +(baseSize * rand(0.85, 1.15)).toFixed(SD[pair]),
+        status: 'OPEN', filledPct: 0, tier,
+        age: Math.floor(rand(8, 210)),
+      });
+    }
+  });
+  return orders;
+}
+
+// ─── Sparkline ────────────────────────────────────────────────────────────────
+
+function Sparkline({ data, w = 64, h = 22 }) {
+  if (!data || data.length < 2) return null;
+  const min = Math.min(...data), max = Math.max(...data);
+  const range = max - min || 0.0001;
+  const pts = data.map((v, i) =>
+    `${(i / (data.length - 1)) * w},${h - ((v - min) / range) * (h - 2) - 1}`
+  ).join(' ');
+  const color = data[data.length - 1] >= data[0] ? '#10b981' : '#f87171';
+  return (
+    <svg width={w} height={h} style={{ display: 'block' }}>
+      <polyline points={pts} fill="none" stroke={color} strokeWidth="1.5"
+        strokeLinejoin="round" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+// ─── Exchange Badge ───────────────────────────────────────────────────────────
+
+function ExBadge({ name, connected }) {
+  return (
+    <div style={{
+      display: 'flex', alignItems: 'center', gap: 6,
+      padding: '4px 10px', borderRadius: 4, fontSize: 11,
+      border: `1px solid ${connected ? '#065f46' : '#1e293b'}`,
+      background: connected ? 'rgba(16,185,129,0.08)' : 'rgba(30,41,59,0.3)',
+    }}>
+      <span style={{
+        width: 7, height: 7, borderRadius: '50%',
+        background: connected ? '#10b981' : '#374151',
+        display: 'inline-block',
+        ...(connected ? { animation: 'blink 1.8s ease-in-out infinite' } : {}),
+      }} />
+      <span style={{ color: connected ? '#6ee7b7' : '#475569', fontWeight: 700, letterSpacing: '0.06em' }}>{name}</span>
+      <span style={{ color: connected ? '#059669' : '#334155' }}>{connected ? 'CONNECTED' : 'OFFLINE'}</span>
+    </div>
+  );
+}
+
+// ─── Stat Card ────────────────────────────────────────────────────────────────
+
+function StatCard({ label, value, sub, valueColor = '#e2e8f0', dot }) {
+  return (
+    <div className="card" style={{ padding: 16 }}>
+      <div style={{ fontSize: 10, color: '#475569', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: 6 }}>
+        {label}
+      </div>
+      <div style={{ fontSize: 22, fontWeight: 700, color: valueColor, display: 'flex', alignItems: 'center', gap: 6 }}>
+        {dot && <span style={{ width: 7, height: 7, borderRadius: '50%', background: valueColor, display: 'inline-block', animation: 'blink 1.8s ease-in-out infinite' }} />}
+        {value}
+      </div>
+      {sub && <div style={{ fontSize: 11, color: '#475569', marginTop: 4 }}>{sub}</div>}
+    </div>
+  );
+}
+
+// ─── Inventory Bar ────────────────────────────────────────────────────────────
+
+function InvBar({ asset, pct, usdVal, target = 33.33 }) {
+  const colors = { BTC: '#f97316', ETH: '#60a5fa', USDT: '#34d399', USDC: '#22d3ee' };
+  const color  = colors[asset] || '#94a3b8';
+  const off    = Math.abs(pct - target) > 9;
+  return (
+    <div style={{ marginBottom: 14 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }}>
+        <span style={{ color: color, fontWeight: 700 }}>{asset}</span>
+        <span style={{ display: 'flex', gap: 10 }}>
+          <span style={{ color: '#475569' }}>{fmtUSD(usdVal)}</span>
+          <span style={{ color: off ? '#fbbf24' : '#64748b', fontWeight: off ? 700 : 400 }}>{fmt(pct, 1)}%</span>
+        </span>
+      </div>
+      <div style={{ height: 8, background: '#0f172a', borderRadius: 4, overflow: 'hidden', position: 'relative' }}>
+        <div style={{
+          height: '100%', borderRadius: 4, background: color,
+          width: `${clamp(pct, 0, 100)}%`,
+          transition: 'width 0.8s ease',
+          boxShadow: `0 0 8px ${color}55`,
+        }} />
+        <div style={{ position: 'absolute', top: 0, left: `${target}%`, width: 1, height: '100%', background: '#475569', opacity: 0.7 }} />
+      </div>
+    </div>
+  );
+}
+
+// ─── App ──────────────────────────────────────────────────────────────────────
+
+function App() {
+  const [botRunning, setBotRunning]   = useState(false);
+  const [prices, setPrices]           = useState(initPrices);
+  const [pnl, setPnl]                 = useState(3142.88);
+  const [fillRate, setFillRate]       = useState(74.6);
+  const [inv, setInv]                 = useState({ BTC: 34.8, ETH: 27.1, USDT: 38.1 });
+  const [flashMap, setFlashMap]       = useState({});
+  const [orders, setOrders]           = useState(() => makeOrders(initPrices(), { spread: '0.12', orderAmount: '0.1' }));
+  const [alerts, setAlerts]           = useState([]);
+  const [tickCount, setTickCount]     = useState(0);
+  const [clock, setClock]             = useState(new Date());
+  const [cfg, setCfg]                 = useState({
+    spread: '0.12', refreshTime: '30', orderAmount: '0.10',
+    maxBTC: '2.00', maxETH: '20.00', maxUSDT: '150000',
+  });
+
+  const pricesRef = useRef(prices);
+  pricesRef.current = prices;
+  const cfgRef = useRef(cfg);
+  cfgRef.current = cfg;
+
+  // Clock tick every second
+  useEffect(() => {
+    const t = setInterval(() => setClock(new Date()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // Bot simulation tick every 3 seconds
+  useEffect(() => {
+    if (!botRunning) return;
+    const t = setInterval(() => {
+      setPrices(prev => {
+        const next = {};
+        const flash = {};
+        PAIRS.forEach(pair => {
+          const old = prev[pair];
+          const [mn, mx] = RANGES[pair];
+          const sp  = clamp(parseFloat(cfgRef.current.spread) || 0.12, 0.01, 5);
+          const mid = walk(old.mid, VOLS[pair], mn, mx);
+          next[pair] = {
+            mid,
+            bid: +(mid * (1 - sp / 200)).toFixed(PD[pair]),
+            ask: +(mid * (1 + sp / 200)).toFixed(PD[pair]),
+            spread: sp,
+            dir: mid >= old.mid ? 'up' : 'down',
+            history: [...old.history.slice(1), mid],
+          };
+          flash[pair] = mid >= old.mid ? 'up' : 'down';
+        });
+        setFlashMap(flash);
+        setTimeout(() => setFlashMap({}), 650);
+        return next;
+      });
+
+      setPnl(p => p + (Math.random() - 0.44) * rand(30, 160));
+      setFillRate(r => clamp(r + (Math.random() - 0.5) * 2.2, 54, 93));
+      setInv(iv => {
+        const btc  = clamp(iv.BTC + (Math.random() - 0.5) * 1.8, 14, 58);
+        const eth  = clamp(iv.ETH + (Math.random() - 0.5) * 1.4, 10, 48);
+        const usdt = clamp(100 - btc - eth, 8, 65);
+        return { BTC: btc, ETH: eth, USDT: usdt };
+      });
+      setTickCount(c => c + 1);
+    }, 3000);
+    return () => clearInterval(t);
+  }, [botRunning]);
+
+  // Regenerate orders on tick or config change
+  useEffect(() => {
+    setOrders(makeOrders(pricesRef.current, cfgRef.current));
+  }, [tickCount, cfg.spread, cfg.orderAmount]);
+
+  // Risk alerts
+  useEffect(() => {
+    const newAlerts = [];
+    const sp = parseFloat(cfg.spread) || 0.12;
+    if (inv.BTC < 20)   newAlerts.push({ id: 'btc-low',    lvl: 'WARN', msg: `BTC allocation ${fmt(inv.BTC, 1)}% — below 20% floor. Bot may halt BTC bids.` });
+    if (inv.ETH < 14)   newAlerts.push({ id: 'eth-low',    lvl: 'WARN', msg: `ETH allocation ${fmt(inv.ETH, 1)}% — critically low. Inventory rebalance needed.` });
+    if (inv.USDT > 52)  newAlerts.push({ id: 'usdt-high',  lvl: 'INFO', msg: `USDT at ${fmt(inv.USDT, 1)}% — consider deploying capital into volatile assets.` });
+    if (sp > 0.30)      newAlerts.push({ id: 'spread',     lvl: 'WARN', msg: `Spread ${sp}% exceeds 0.30% threshold — market competitiveness at risk.` });
+    if (pnl < 500)      newAlerts.push({ id: 'pnl-low',    lvl: 'WARN', msg: `P&L dipped to ${fmtUSD(pnl)} — monitor fill rate and spread tightness.` });
+    if (pnl < 0)        newAlerts.push({ id: 'pnl-neg',    lvl: 'CRIT', msg: `Negative P&L: ${fmtUSD(pnl)} — consider pausing bot and reviewing positions.` });
+    setAlerts(newAlerts);
+  }, [inv, pnl, cfg.spread]);
+
+  // Derived values
+  const BASE_USD = 285000;
+  const priceRatio =
+    (inv.BTC / 100) * (prices['BTC/USDT'].mid / INIT['BTC/USDT']) * 0.42 +
+    (inv.ETH / 100) * (prices['ETH/USDT'].mid / INIT['ETH/USDT']) * 0.30 +
+    (inv.USDT / 100) * 0.28;
+  const invValue   = BASE_USD * (priceRatio / ((0.42 + 0.30 + 0.28) / 3));
+  const invUSD     = { BTC: invValue * inv.BTC / 100, ETH: invValue * inv.ETH / 100, USDT: invValue * inv.USDT / 100 };
+  const activeOrds = orders.filter(o => o.status !== 'CANCELLED').length;
+  const partialOrds = orders.filter(o => o.status === 'PARTIAL').length;
+
+  const sp = parseFloat(cfg.spread) || 0.12;
+  const oa = parseFloat(cfg.orderAmount) || 0.10;
+  const yaml = `strategy: pure_market_making
+exchange: binance
+market: BTC-USDT
+bid_spread: ${sp}%
+ask_spread: ${sp}%
+order_refresh_time: ${cfg.refreshTime || 30}
+order_amount: ${fmt(oa, 4)}
+order_levels: 3
+order_level_amount: ${fmt(oa * 0.5, 4)}
+order_level_spread: 0.01
+max_order_age: 1800
+inventory_skew_enabled: true
+inventory_target_base_pct: 50
+filled_order_delay: 60
+hanging_orders_enabled: false
+order_optimization_enabled: true
+ping_pong_enabled: false
+price_ceiling: -1
+price_floor: -1
+kill_switch_enabled: true
+kill_switch_rate: -0.02
+max_inventory:
+  BTC:  ${cfg.maxBTC || '2.00'}
+  ETH:  ${cfg.maxETH || '20.00'}
+  USDT: ${cfg.maxUSDT || '150000'}`;
+
+  const utcStr = clock.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+
+  // ── Render ─────────────────────────────────────────────────────────────────
+  return (
+    <div className="grid-bg" style={{ minHeight: '100vh', paddingBottom: 32 }}>
+
+      {/* ── Top Bar ── */}
+      <div style={{
+        background: '#080f1e',
+        borderBottom: '1px solid #1e293b',
+        padding: '10px 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        flexWrap: 'wrap', gap: 10,
+        position: 'sticky', top: 0, zIndex: 50,
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+          {/* Logo */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{
+              width: 32, height: 32, borderRadius: 6,
+              background: 'linear-gradient(135deg, #10b981, #3b82f6)',
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+              fontWeight: 900, fontSize: 13, color: '#000',
+            }}>LP</div>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#f1f5f9', letterSpacing: '0.12em' }}>LIQUIDITY DESK</div>
+              <div style={{ fontSize: 10, color: '#334155', letterSpacing: '0.06em' }}>Hummingbot Interface v2.1 · {utcStr}</div>
+            </div>
+          </div>
+          {/* Sim badge */}
+          <div style={{
+            padding: '4px 12px', borderRadius: 4, fontSize: 10, fontWeight: 700,
+            letterSpacing: '0.1em', color: '#fbbf24',
+            background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.35)',
+          }}>⚠ SIMULATION MODE — No real trades or API keys</div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <ExBadge name="Binance" connected={true}  />
+          <ExBadge name="OKX"     connected={false} />
+          <button
+            onClick={() => setBotRunning(r => !r)}
+            style={{
+              padding: '6px 18px', borderRadius: 4, fontSize: 12, fontWeight: 700,
+              letterSpacing: '0.1em', cursor: 'pointer', transition: 'all 0.2s',
+              border: botRunning ? '1px solid #ef4444' : '1px solid #10b981',
+              background: botRunning ? 'rgba(239,68,68,0.12)' : 'rgba(16,185,129,0.12)',
+              color: botRunning ? '#f87171' : '#34d399',
+              fontFamily: 'inherit',
+            }}
+          >
+            {botRunning ? '⏸  PAUSE BOT' : '▶  START BOT'}
+          </button>
+        </div>
+      </div>
+
+      <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+
+        {/* ── Stat Cards ── */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12 }}>
+          <StatCard
+            label="Inventory Value"
+            value={fmtUSD(invValue)}
+            sub={botRunning ? '● Updating live' : '○ Paused'}
+            valueColor="#f1f5f9"
+            dot={botRunning}
+          />
+          <StatCard
+            label="Today's P&L"
+            value={(pnl >= 0 ? '+' : '-') + fmtUSD(pnl)}
+            sub={`${pnl >= 0 ? '▲' : '▼'} ${fmt(Math.abs(pnl / invValue * 100), 3)}% return`}
+            valueColor={pnl >= 0 ? '#34d399' : '#f87171'}
+          />
+          <StatCard
+            label="Active Orders"
+            value={activeOrds}
+            sub={`${partialOrds} partially filled · ${PAIRS.length} pairs`}
+            valueColor="#60a5fa"
+          />
+          <StatCard
+            label="Fill Rate (24h)"
+            value={`${fmt(fillRate, 1)}%`}
+            sub={fillRate > 70 ? 'Above target ▲' : 'Below target ▼'}
+            valueColor={fillRate > 70 ? '#34d399' : '#fbbf24'}
+          />
+        </div>
+
+        {/* ── Middle Row: Live Quotes + Inventory ── */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+
+          {/* Live Quotes */}
+          <div className="card" style={{ padding: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <div className="card-header" style={{ marginBottom: 0 }}>Live Quotes</div>
+              {botRunning && (
+                <span style={{ fontSize: 10, color: '#10b981', animation: 'blink 1.8s ease-in-out infinite' }}>
+                  ● STREAMING · 3s
+                </span>
+              )}
+            </div>
+
+            <table>
+              <thead>
+                <tr style={{ fontSize: 10, color: '#334155', borderBottom: '1px solid #1e293b' }}>
+                  <th style={{ textAlign: 'left',  paddingBottom: 8, fontWeight: 400 }}>PAIR</th>
+                  <th style={{ textAlign: 'right', paddingBottom: 8, fontWeight: 400 }}>TREND</th>
+                  <th style={{ textAlign: 'right', paddingBottom: 8, fontWeight: 400 }}>BID</th>
+                  <th style={{ textAlign: 'right', paddingBottom: 8, fontWeight: 400 }}>ASK</th>
+                  <th style={{ textAlign: 'right', paddingBottom: 8, fontWeight: 400 }}>SPREAD</th>
+                  <th style={{ textAlign: 'right', paddingBottom: 8, fontWeight: 400 }}>24H CHG</th>
+                </tr>
+              </thead>
+              <tbody>
+                {PAIRS.map(pair => {
+                  const p   = prices[pair];
+                  const d   = PD[pair];
+                  const fl  = flashMap[pair];
+                  const chg = (p.mid - INIT[pair]) / INIT[pair] * 100;
+                  return (
+                    <tr
+                      key={pair}
+                      className={fl === 'up' ? 'flash-up' : fl === 'down' ? 'flash-down' : ''}
+                      style={{ borderBottom: '1px solid #0f172a' }}
+                    >
+                      <td style={{ padding: '10px 0', fontSize: 12, color: '#cbd5e1', fontWeight: 700 }}>{pair}</td>
+                      <td style={{ padding: '10px 0', textAlign: 'right' }}>
+                        <Sparkline data={p.history} w={60} h={20} />
+                      </td>
+                      <td style={{ padding: '10px 0', textAlign: 'right', fontSize: 12, color: '#34d399', fontWeight: 600 }}>
+                        {fmt(p.bid, d)}
+                      </td>
+                      <td style={{ padding: '10px 0', textAlign: 'right', fontSize: 12, color: '#f87171', fontWeight: 600 }}>
+                        {fmt(p.ask, d)}
+                      </td>
+                      <td style={{ padding: '10px 0', textAlign: 'right', fontSize: 11, color: '#64748b' }}>
+                        {fmt(p.spread, 3)}%
+                      </td>
+                      <td style={{ padding: '10px 0', textAlign: 'right', fontSize: 11, color: chg >= 0 ? '#10b981' : '#ef4444' }}>
+                        {chg >= 0 ? '+' : ''}{fmt(chg, 2)}%
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Inventory Exposure */}
+          <div className="card" style={{ padding: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <div className="card-header" style={{ marginBottom: 0 }}>Inventory Exposure</div>
+              <span style={{ fontSize: 10, color: '#334155' }}>Target ≈ 33.3% each · ╎ = target</span>
+            </div>
+
+            <InvBar asset="BTC"  pct={inv.BTC}  usdVal={invUSD.BTC}  target={33.33} />
+            <InvBar asset="ETH"  pct={inv.ETH}  usdVal={invUSD.ETH}  target={33.33} />
+            <InvBar asset="USDT" pct={inv.USDT} usdVal={invUSD.USDT} target={33.33} />
+
+            <div style={{
+              marginTop: 16, padding: '10px 14px', background: '#060b17',
+              borderRadius: 4, border: '1px solid #1e293b',
+              display: 'flex', justifyContent: 'space-between', fontSize: 11,
+            }}>
+              <div>
+                <div style={{ color: '#475569', marginBottom: 2 }}>Total Inventory</div>
+                <div style={{ color: '#f1f5f9', fontWeight: 700, fontSize: 16 }}>{fmtUSD(invValue)}</div>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ color: '#475569', marginBottom: 2 }}>Unrealised PnL</div>
+                <div style={{ color: pnl >= 0 ? '#34d399' : '#f87171', fontWeight: 700, fontSize: 16 }}>
+                  {pnl >= 0 ? '+' : '-'}{fmtUSD(pnl)}
+                </div>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ color: '#475569', marginBottom: 2 }}>Fill Rate</div>
+                <div style={{ color: fillRate > 70 ? '#34d399' : '#fbbf24', fontWeight: 700, fontSize: 16 }}>
+                  {fmt(fillRate, 1)}%
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* ── Bottom Row: Orders + Config ── */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+
+          {/* Order Book */}
+          <div className="card" style={{ padding: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <div className="card-header" style={{ marginBottom: 0 }}>Open Orders</div>
+              <span style={{ fontSize: 10, color: '#475569' }}>{orders.length} orders · 3 pairs · 3 tiers</span>
+            </div>
+            <div style={{ overflowX: 'auto' }}>
+              <table>
+                <thead>
+                  <tr style={{ fontSize: 10, color: '#334155', borderBottom: '1px solid #1e293b' }}>
+                    {['PAIR','SIDE','PRICE','SIZE','FILLED','STATUS','AGE'].map(h => (
+                      <th key={h} style={{
+                        textAlign: ['PRICE','SIZE','FILLED','AGE'].includes(h) ? 'right' : 'left',
+                        paddingBottom: 8, paddingRight: h !== 'AGE' ? 12 : 0, fontWeight: 400,
+                      }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {orders.slice(0, 14).map(o => {
+                    const isBid = o.side === 'BID';
+                    return (
+                      <tr key={o.id} style={{
+                        borderBottom: '1px solid #0c1420',
+                        fontSize: 11,
+                        transition: 'background 0.15s',
+                      }}
+                        onMouseEnter={e => e.currentTarget.style.background = '#0f172a'}
+                        onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                      >
+                        <td style={{ padding: '6px 12px 6px 0', color: '#94a3b8' }}>
+                          {o.pair.replace('/USDT', '')}
+                          <span style={{ fontSize: 9, color: '#334155' }}>/USDT</span>
+                        </td>
+                        <td style={{ padding: '6px 12px 6px 0', fontWeight: 700, color: isBid ? '#34d399' : '#f87171' }}>
+                          {o.side}
+                        </td>
+                        <td style={{ padding: '6px 12px 6px 0', textAlign: 'right', color: isBid ? '#34d399' : '#f87171', fontVariantNumeric: 'tabular-nums' }}>
+                          {fmt(o.price, PD[o.pair])}
+                        </td>
+                        <td style={{ padding: '6px 12px 6px 0', textAlign: 'right', color: '#cbd5e1', fontVariantNumeric: 'tabular-nums' }}>
+                          {fmt(o.size, SD[o.pair])}
+                        </td>
+                        <td style={{ padding: '6px 12px 6px 0', textAlign: 'right' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5 }}>
+                            <div style={{ width: 36, height: 4, background: '#0f172a', borderRadius: 2, overflow: 'hidden' }}>
+                              <div style={{
+                                width: `${o.filledPct}%`, height: '100%', borderRadius: 2,
+                                background: o.status === 'PARTIAL' ? '#f59e0b' : '#1e293b',
+                              }} />
+                            </div>
+                            <span style={{ color: '#475569', fontSize: 10 }}>{fmt(o.filledPct, 0)}%</span>
+                          </div>
+                        </td>
+                        <td style={{ padding: '6px 12px 6px 0' }}>
+                          <span className={o.status === 'PARTIAL' ? 'tag tag-partial' : 'tag tag-open'}>
+                            {o.status}
+                          </span>
+                        </td>
+                        <td style={{ padding: '6px 0', textAlign: 'right', color: '#334155', fontSize: 10 }}>
+                          {o.age}s
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Hummingbot Config */}
+          <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="card-header">Hummingbot Config — pure_market_making</div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              {[
+                { k: 'spread',      label: 'Bid/Ask Spread %',    ph: '0.12' },
+                { k: 'refreshTime', label: 'Order Refresh (sec)', ph: '30'   },
+                { k: 'orderAmount', label: 'Order Amount (BTC)',  ph: '0.10' },
+                { k: 'maxBTC',      label: 'Max Inventory BTC',   ph: '2.00' },
+                { k: 'maxETH',      label: 'Max Inventory ETH',   ph: '20.00'},
+                { k: 'maxUSDT',     label: 'Max Inventory USDT',  ph: '150000'},
+              ].map(({ k, label, ph }) => (
+                <div key={k}>
+                  <div style={{ fontSize: 10, color: '#475569', marginBottom: 4 }}>{label}</div>
+                  <input
+                    className="cfg"
+                    type="text"
+                    value={cfg[k]}
+                    placeholder={ph}
+                    onChange={e => setCfg(c => ({ ...c, [k]: e.target.value }))}
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div style={{
+              background: '#040810',
+              border: '1px solid #1e293b',
+              borderRadius: 4,
+              padding: '10px 12px',
+              flex: 1,
+            }}>
+              <div style={{ fontSize: 10, color: '#334155', marginBottom: 6, letterSpacing: '0.1em' }}>
+                ▼ GENERATED config.yml
+              </div>
+              <pre className="yaml">{yaml}</pre>
+            </div>
+          </div>
+        </div>
+
+        {/* ── Risk Alerts ── */}
+        <div className="card" style={{ padding: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: alerts.length ? 12 : 0 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>Risk Alerts</div>
+            <span style={{ fontSize: 10, color: '#334155' }}>Auto-evaluated every tick</span>
+          </div>
+
+          {alerts.length === 0 ? (
+            <div style={{ fontSize: 11, color: '#10b981', display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ animation: 'blink 1.8s ease-in-out infinite' }}>●</span>
+              All systems nominal — no active alerts. Inventory and spread within configured thresholds.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {alerts.map(a => {
+                const styles = {
+                  CRIT: { bg: 'rgba(239,68,68,0.08)',   border: 'rgba(239,68,68,0.3)',   color: '#f87171',  label: '#ef4444' },
+                  WARN: { bg: 'rgba(245,158,11,0.08)',  border: 'rgba(245,158,11,0.3)',  color: '#fbbf24',  label: '#f59e0b' },
+                  INFO: { bg: 'rgba(59,130,246,0.08)',  border: 'rgba(59,130,246,0.3)',  color: '#93c5fd',  label: '#3b82f6' },
+                }[a.lvl];
+                return (
+                  <div key={a.id} style={{
+                    display: 'flex', alignItems: 'flex-start', gap: 10,
+                    padding: '8px 12px', borderRadius: 4, fontSize: 11,
+                    background: styles.bg, border: `1px solid ${styles.border}`, color: styles.color,
+                  }}>
+                    <span style={{ fontWeight: 700, color: styles.label, whiteSpace: 'nowrap' }}>[{a.lvl}]</span>
+                    <span>{a.msg}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* ── Footer ── */}
+        <div style={{
+          textAlign: 'center', fontSize: 10, color: '#1e293b',
+          letterSpacing: '0.08em', paddingTop: 4,
+        }}>
+          LP DESK MVP · HUMMINGBOT PURE_MARKET_MAKING · SIMULATION MODE · NO REAL CAPITAL DEPLOYED · {utcStr}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
